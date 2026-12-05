@@ -387,3 +387,40 @@ async def test_cancelling_a_drain_leaves_the_connection_queued_for_a_later_close
     finish.set()
     await pool.aclose()
     assert doomed in closed, "Expected the requeued connection to be closed later."
+
+
+async def test_diagnostics_snapshot_lifecycle() -> None:
+    pool = ConnectionPool(connect_cb=dummy_connect_factory())
+    initial = pool.diagnostics()
+    assert initial.handshake_attempts == 0
+    first = await pool.get(timeout=1)
+    assert pool.diagnostics().checked_out == 1
+    pool.put(first)
+    assert pool.diagnostics().available == 1
+    assert await pool.get(timeout=1) is first
+    snapshot = pool.diagnostics()
+    assert snapshot.reuse_count == 1
+    assert snapshot.handshake_attempts == snapshot.handshake_successes == 1
+    pool.invalidate()
+    assert pool.diagnostics().retired == 1
+    assert pool.diagnostics().checked_out == 0
+    pool.put(first)
+    assert pool.diagnostics().pending_close == 1
+    await pool.aclose()
+    assert pool.diagnostics().pending_close == 0
+    assert snapshot.reuse_count == 1
+    assert initial.handshake_attempts == 0
+
+
+async def test_diagnostics_distinguishes_failed_handshakes() -> None:
+    async def connect(timeout: float) -> DummyConnection:
+        raise ConnectionError("synthetic failure")
+
+    pool = ConnectionPool(connect_cb=connect)
+    with pytest.raises(ConnectionError):
+        await pool.get(timeout=1)
+    stats = pool.diagnostics()
+    assert stats.handshake_attempts == 1
+    assert stats.handshake_successes == 0
+    assert stats.available == stats.checked_out == 0
+    await pool.aclose()

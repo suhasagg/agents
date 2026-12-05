@@ -3,12 +3,27 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from ..log import logger
 from . import aio
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class ConnectionPoolDiagnostics:
+    """Numeric point-in-time pool state; counters are lifetime totals."""
+
+    available: int
+    checked_out: int
+    retired: int
+    pending_close: int
+    handshake_attempts: int
+    handshake_successes: int
+    reuse_count: int
+    invalidation_count: int
 
 
 class ConnectionPool(Generic[T]):
@@ -54,12 +69,33 @@ class ConnectionPool(Generic[T]):
         # bumped by invalidate() so a connection whose handshake was already in
         # flight can be recognised as stale once it completes.
         self._invalidations: int = 0
+        self._handshake_attempts = 0
+        self._handshake_successes = 0
+        self._reuse_count = 0
 
         self._prewarm_task: weakref.ref[asyncio.Task[None]] | None = None
 
         # Timing info from the last get() call
         self.last_acquire_time: float = 0.0
         self.last_connection_reused: bool = False
+
+    def diagnostics(self) -> ConnectionPoolDiagnostics:
+        """Return an on-demand aggregate snapshot on the pool's event loop.
+
+        Retired connections are still checked out but reported separately.
+        Pending-close counts exclude callbacks already in progress. Successful
+        handshakes include stale sockets that are immediately discarded.
+        """
+        return ConnectionPoolDiagnostics(
+            available=len(self._available),
+            checked_out=len(self._connections) - len(self._available),
+            retired=len(self._retired),
+            pending_close=len(self._to_close),
+            handshake_attempts=self._handshake_attempts,
+            handshake_successes=self._handshake_successes,
+            reuse_count=self._reuse_count,
+            invalidation_count=self._invalidations,
+        )
 
     async def _connect(self, timeout: float) -> T:
         """Create a new connection.
@@ -74,7 +110,9 @@ class ConnectionPool(Generic[T]):
             raise NotImplementedError("Must provide connect_cb or implement connect()")
         while True:
             invalidations = self._invalidations
+            self._handshake_attempts += 1
             connection = await self._connect_cb(timeout)
+            self._handshake_successes += 1
             if invalidations == self._invalidations:
                 break
             # options changed during the handshake, so this socket carries the old ones.
@@ -137,6 +175,7 @@ class ConnectionPool(Generic[T]):
                         self._connections[conn] = now
                     self.last_acquire_time = 0.0
                     self.last_connection_reused = True
+                    self._reuse_count += 1
                     return conn
                 # connection expired; mark it for resetting.
                 self.remove(conn)
