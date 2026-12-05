@@ -28,6 +28,7 @@ __all__ = [
     "SimulationMode",
     "ScenarioUserdata",
     "SimulationVerdict",
+    "SimulationAssertion",
     "SimulationContext",
 ]
 
@@ -38,6 +39,20 @@ class SimulationVerdict:
 
     success: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class SimulationAssertion:
+    """A local failure record. Details are stored as immutable JSON text."""
+
+    check_id: str
+    reason: str
+    details_json: str
+
+    @property
+    def details(self) -> dict[str, Any]:
+        """Return a fresh copy of the explicitly supplied JSON object."""
+        return json.loads(self.details_json)
 
 
 class SimulationContext:
@@ -61,6 +76,7 @@ class SimulationContext:
         self._run: proto.SimulationRun | None = None
         self._simulator_verdict: SimulationVerdict | None = None
         self._user_verdict: SimulationVerdict | None = None
+        self._assertions: list[SimulationAssertion] = []
 
     @property
     def scenario(self) -> proto.Scenario:
@@ -136,14 +152,44 @@ class SimulationContext:
         data: ScenarioUserdata = json.loads(self._scenario.userdata)
         return data
 
-    def fail(self, reason: str = "") -> None:
+    def fail(
+        self,
+        reason: str = "",
+        *,
+        check_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         """Veto this run from your own checks (e.g. final DB state diverged).
 
         The effective result is the AND of both verdicts, so this can only fail a run
         the simulator passed, never rescue one. The simulator's verdict is still
-        reported. The last call wins if you call :meth:`fail` more than once.
+        reported. The last call wins for the legacy verdict. Supplying a
+        check_id also records a local structured assertion (up to 64).
+        Explicit details must be JSON serializable and at most 4096 UTF-8 bytes.
+        No structured details are sent to the simulation service by this API.
         """
+        if details is not None and check_id is None:
+            raise ValueError("details require a check_id")
+        if check_id is not None:
+            if not check_id.strip() or len(check_id) > 128:
+                raise ValueError("check_id must contain 1 to 128 characters")
+            if len(self._assertions) >= 64:
+                raise ValueError("at most 64 structured assertions are supported")
+            if len(reason.encode("utf-8")) > 4096:
+                raise ValueError("structured assertion reason exceeds 4096 bytes")
+            try:
+                encoded = json.dumps(details if details is not None else {}, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("details must be JSON serializable") from exc
+            if len(encoded.encode("utf-8")) > 4096:
+                raise ValueError("details exceed 4096 bytes")
+            self._assertions.append(SimulationAssertion(check_id, reason, encoded))
         self._user_verdict = SimulationVerdict(success=False, reason=reason)
+
+    @property
+    def assertions(self) -> tuple[SimulationAssertion, ...]:
+        """Structured local failures, in the order they were recorded."""
+        return tuple(self._assertions)
 
     @property
     def user_verdict(self) -> SimulationVerdict | None:
